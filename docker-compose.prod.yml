@@ -1,0 +1,247 @@
+# Phase 16: staging / production stack. Not for local development; that is docker-compose.yml.
+#
+#   docker compose -f docker-compose.prod.yml --env-file infra/env/production.env config   # validate
+#   docker compose -f docker-compose.prod.yml --env-file infra/env/production.env run --rm migrate
+#   docker compose -f docker-compose.prod.yml --env-file infra/env/production.env up -d
+#
+# Staging uses the same file with infra/env/staging.env and its own project name
+# (COMPOSE_PROJECT_NAME) and SECRETS_DIR. Full procedure: docs/phase16-deployment-runbook.md.
+#
+# Differences from development:
+#   - Only the edge proxy publishes ports (80/443).
+#   - No database, Redis, API or object-storage port is reachable from outside.
+#   - No Mailpit or MinIO. Mail goes to a real SMTP relay; files go to S3 or a maintained
+#     S3-compatible service.
+#   - Secrets are files under SECRETS_DIR (git-ignored), passed to the app as NAME_FILE, never as
+#     environment values. Optional provider secrets are added the same way in the env file, e.g.
+#     RAZORPAY_KEY_SECRET_FILE=/run/secrets/razorpay_key_secret.
+#   - Images are pulled by tag (IMAGE_REGISTRY / APP_VERSION) when built by CI, or built locally.
+#   - The database is external by default (managed PostgreSQL with PITR). The "bundled-db" profile
+#     runs PostgreSQL and the backup service on the same host for small single-server installs.
+
+name: ${COMPOSE_PROJECT_NAME:-connecthive-prod}
+
+x-backend-env: &backend-env
+  ENVIRONMENT: ${ENVIRONMENT:?set ENVIRONMENT to staging or production}
+  APP_VERSION: ${APP_VERSION:?set APP_VERSION to the release being deployed}
+  # Secrets: files mounted from SECRETS_DIR at /run/secrets (see infra/env/README.md).
+  DATABASE_URL_FILE: /run/secrets/database_url
+  APP_DATABASE_URL_FILE: /run/secrets/app_database_url
+  APP_DB_PASSWORD_FILE: /run/secrets/app_db_password
+  REDIS_URL_FILE: /run/secrets/redis_url
+  JWT_SECRET_FILE: /run/secrets/jwt_secret
+  SECRETS_ENCRYPTION_KEY_FILE: /run/secrets/secrets_encryption_key
+  METRICS_TOKEN_FILE: /run/secrets/metrics_token
+  STORAGE_S3_ACCESS_KEY_FILE: /run/secrets/storage_s3_access_key
+  STORAGE_S3_SECRET_KEY_FILE: /run/secrets/storage_s3_secret_key
+  SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+  # Fixed for this topology.
+  CLAMAV_HOST: clamav
+  CLAMAV_PORT: "3310"
+  DOCUMENT_SCANNER: clamav
+  STORAGE_BACKEND: s3
+  STORAGE_LOCAL_FALLBACK: "false"
+  COOKIE_SECURE: "true"
+  PUBLIC_URL_SCHEME: https
+  PUBLIC_URL_PORT: ""
+  # Only the proxies inside this Docker network may set X-Forwarded-For / -Proto.
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.16.0.0/12}
+  WORKER_HEARTBEAT_FILE: /tmp/hrms-worker-heartbeat
+
+x-backend: &backend
+  image: ${IMAGE_REGISTRY:-connecthive}/hrms-backend:${APP_VERSION}
+  build:
+    context: ./backend
+    args:
+      APP_VERSION: ${APP_VERSION}
+  env_file:
+    - ${APP_ENV_FILE:?set APP_ENV_FILE to infra/env/staging.env or infra/env/production.env}
+  environment: *backend-env
+  volumes:
+    - ${SECRETS_DIR:?set SECRETS_DIR to the directory holding the secret files}:/run/secrets:ro
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "10"
+
+services:
+  db:
+    profiles: [bundled-db]
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: hrms
+      POSTGRES_DB: hrms
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    command:
+      - postgres
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-200}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-1GB}
+      - -c
+      - log_min_duration_statement=1000
+      - -c
+      - log_connections=off
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/prod-init:/docker-entrypoint-initdb.d:ro
+      - ${SECRETS_DIR}:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrms -d hrms"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  # Scheduled logical backups of the bundled database (managed databases use the provider's backups
+  # and PITR instead). Dumps land in the "backups" volume; copy them off the host (see the DR doc).
+  backup:
+    profiles: [bundled-db]
+    image: pgvector/pgvector:pg17
+    entrypoint: ["sh", "-c", "while true; do sh /scripts/backup.sh || echo '{\"component\":\"backup\",\"msg\":\"backup FAILED\"}'; sleep ${BACKUP_INTERVAL_SECONDS:-86400}; done"]
+    environment:
+      PGHOST: db
+      PGUSER: hrms
+      PGDATABASE: hrms
+      PGPASSWORD_FILE: /run/secrets/postgres_password
+      BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_KEEP_MIN: ${BACKUP_KEEP_MIN:-7}
+    volumes:
+      - ./infra/backup:/scripts:ro
+      - backups:/backups
+      - ${SECRETS_DIR}:/run/secrets:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+
+  redis:
+    image: redis:7.4-alpine
+    # Password from the secret file. Rate-limit counters and caches only (no durable data), so
+    # no persistence. When memory is full, keys with a TTL are evicted first.
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "$$(tr -d '\r\n' < /run/secrets/redis_password)" --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-256mb} --maxmemory-policy volatile-lru --protected-mode yes
+    volumes:
+      - ${SECRETS_DIR}:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(tr -d '\r\n' < /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging: *logging
+
+  clamav:
+    image: clamav/clamav:1.4
+    volumes:
+      - clamavdata:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 600s
+      retries: 5
+    restart: unless-stopped
+    logging: *logging
+
+  # One-off: pre-deploy validation, migrations, the restricted role's login, then the check again
+  # at head. Run it explicitly ("run --rm migrate") before rolling the API and worker.
+  migrate:
+    <<: *backend
+    profiles: [migrate]
+    command:
+      - sh
+      - -c
+      - python -m app.scripts.predeploy_check && alembic upgrade head && python -m app.scripts.db_roles && python -m app.scripts.predeploy_check --require-head
+    restart: "no"
+
+  backend:
+    <<: *backend
+    restart: unless-stopped
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.scripts.worker"]
+    stop_grace_period: 75s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.scripts.worker_health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  frontend:
+    image: ${IMAGE_REGISTRY:-connecthive}/hrms-frontend:${APP_VERSION}
+    build:
+      context: ./frontend
+      args:
+        APP_VERSION: ${APP_VERSION}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      backend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+
+  proxy:
+    image: caddy:2.10-alpine
+    ports:
+      - "${PROXY_HTTP_PORT:-80}:80"
+      - "${PROXY_HTTPS_PORT:-443}:443"
+    environment:
+      BASE_DOMAIN: ${BASE_DOMAIN:?set BASE_DOMAIN, e.g. connecthivecrm.com}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL for certificate expiry notices}
+    volumes:
+      - ./infra/proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${SECRETS_DIR}/tls_cert.pem:/run/secrets/tls_cert:ro
+      - ${SECRETS_DIR}/tls_key.pem:/run/secrets/tls_key:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  pgdata:
+  backups:
+  clamavdata:
+  caddydata:
+  caddyconfig:

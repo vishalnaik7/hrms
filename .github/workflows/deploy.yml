@@ -1,0 +1,76 @@
+# Phase 16: deploy a released version to staging, then (separately approved) to production.
+#
+# Manual only (workflow_dispatch). Production is DISABLED until all of these are true:
+#   1. the repository variable PRODUCTION_DEPLOY_ENABLED is "true", which the owner sets only after
+#      approving go-live;
+#   2. the same version deployed to staging in this run and passed its smoke checks;
+#   3. a required reviewer approves the "production" GitHub environment (Settings → Environments →
+#      production → Required reviewers).
+#
+# Each environment needs these secrets in GitHub: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY,
+# DEPLOY_KNOWN_HOSTS. The host runs infra/deploy/deploy.sh (docs/phase16-deployment-runbook.md).
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to deploy (e.g. v16.0.0)"
+        required: true
+      target:
+        description: "staging only, or staging then production"
+        type: choice
+        options: [staging, staging-then-production]
+        default: staging
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+      - name: Deploy to staging
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # The version reaches the shell only through this validated variable (no expression injection).
+          printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "invalid version"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "$TARGET" "cd /opt/connecthive && git fetch --tags && git checkout $VERSION && sh infra/deploy/deploy.sh staging $VERSION"
+
+  production:
+    needs: [staging]
+    if: ${{ inputs.target == 'staging-then-production' && vars.PRODUCTION_DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+      - name: Deploy to production
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # The version reaches the shell only through this validated variable (no expression injection).
+          printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "invalid version"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy "$TARGET" "cd /opt/connecthive && git fetch --tags && git checkout $VERSION && sh infra/deploy/deploy.sh production $VERSION"

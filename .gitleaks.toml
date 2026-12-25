@@ -1,0 +1,24 @@
+# Phase 16: secret-scan configuration (gitleaks; used by CI and the local scan).
+# Default rules, plus a reviewed allowlist of false positives. Every one of them was reviewed on
+# 12 Dec 2026: test fixtures with throwaway passwords, and a statutory template's "key" field.
+# Never add a path here to hide a real credential: rotate it instead.
+title = "ConnectHiveCRM gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed false positives"
+paths = [
+  # Test fixtures (throwaway passwords, signing secrets for local HMAC tests).
+  '''^backend/tests/''',
+  '''\.test\.tsx?$''',
+  '''^frontend/e2e/''',
+  # Lockfiles carry integrity hashes, not secrets.
+  '''package-lock\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  # Statutory rule templates are keyed by a public identifier ("key": "gratuity-pga-1972").
+  '''key": "[a-z0-9]+(-[a-z0-9]+)*-\d{4}(-\d{2}-\d{2})?"''',
+]

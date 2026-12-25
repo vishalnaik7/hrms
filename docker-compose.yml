@@ -1,0 +1,204 @@
+name: connecthive-hrms
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: hrms
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hrms}
+      POSTGRES_DB: hrms
+    ports:
+      # 5433 on the host so it does not clash with a locally installed PostgreSQL.
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrms -d hrms"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Captures every e-mail the app sends (nothing is delivered). Inbox: http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+
+  # S3-compatible object storage for documents, exports and other files (development/test).
+  # MinIO server packaged by Bitnami ("legacy" repository: the MinIO project no longer
+  # publishes community images). Frozen, unpatched image: development only; use AWS S3 or a
+  # maintained S3-compatible service in production. Reachable only from this machine.
+  minio:
+    image: bitnamilegacy/minio:2025.4.22
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-hrms-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-dev-only-minio-password-change-me}
+      MINIO_DEFAULT_BUCKETS: ${STORAGE_S3_BUCKET:-hrms-files}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - miniodata:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Malware scanner (clamd on 3310). The first start downloads signatures (~200 MB) and can
+  # take several minutes; uploads wait in "pending scan" until it is ready (fail closed).
+  clamav:
+    image: clamav/clamav:1.4
+    ports:
+      - "127.0.0.1:${CLAMAV_HOST_PORT:-3310}:3310"
+    volumes:
+      - clamavdata:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 600s
+      retries: 5
+
+  migrate:
+    build: ./backend
+    # Schema migrations as the owner role, then give the restricted application role its login.
+    command: ["sh", "-c", "alembic upgrade head && python -m app.scripts.db_roles"]
+    environment: &backend-env
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+psycopg://hrms:${POSTGRES_PASSWORD:-hrms}@db:5432/hrms
+      # API and workers connect as hrms_app (no superuser, no BYPASSRLS): row-level security.
+      APP_DATABASE_URL: postgresql+psycopg://hrms_app:${APP_DB_PASSWORD:-hrms_app_dev}@db:5432/hrms
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-hrms_app_dev}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      STORAGE_S3_BUCKET: ${STORAGE_S3_BUCKET:-hrms-files}
+      STORAGE_S3_ENDPOINT: http://minio:9000
+      STORAGE_S3_ACCESS_KEY: ${MINIO_ROOT_USER:-hrms-minio}
+      STORAGE_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-dev-only-minio-password-change-me}
+      # Files written before object storage stay readable until migrated (read-only).
+      STORAGE_LOCAL_FALLBACK: "true"
+      DOCUMENT_SCANNER: ${DOCUMENT_SCANNER:-clamav}
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:-dev-only-insecure-secret-change-me-0123456789}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ORIGINS: '["http://localhost:${FRONTEND_HOST_PORT:-8080}","http://localhost:5173"]'
+      LOG_LEVEL: INFO
+      # Tenants at <slug>.localhost:8080, platform console at admin.localhost:8080.
+      TENANT_BASE_DOMAINS: '["localhost"]'
+      PLATFORM_HOSTS: '["admin.localhost"]'
+      PUBLIC_URL_SCHEME: http
+      PUBLIC_URL_PORT: ":${FRONTEND_HOST_PORT:-8080}"
+      REQUIRE_EMAIL_VERIFICATION: "true"
+      # Raise for end-to-end test runs, which register throwaway companies.
+      REGISTRATION_RATE_LIMIT: ${REGISTRATION_RATE_LIMIT:-10}
+      EMAIL_BACKEND: smtp
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      # Payments: the development simulator by default (flagged simulated, never revenue). For
+      # Razorpay TEST mode set BILLING_PROVIDER=razorpay and the RAZORPAY_* values in a git-ignored
+      # .env file next to this compose file (see docs/phase12-razorpay-setup.md). Never put keys here.
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-mock}
+      RAZORPAY_MODE: ${RAZORPAY_MODE:-test}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      MOCK_WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-dev-only-mock-webhook-secret-change-me}
+      # Only the nginx container proxies to the API inside this network. Port 8000 is also
+      # published for local debugging, so forwarded headers are trusted from the Docker
+      # network only.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.16.0.0/12}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
+      # Per worker process: 4 workers x (5 + 10) = 60 connections at most.
+      DB_POOL_SIZE: 5
+      DB_MAX_OVERFLOW: 10
+    depends_on:
+      db:
+        condition: service_healthy
+
+  backend:
+    build: ./backend
+    environment: *backend-env
+    restart: unless-stopped
+    # uvicorn waits up to 30 s for in-flight requests on SIGTERM (Dockerfile).
+    stop_grace_period: 40s
+    ports:
+      # Host port overridable when 8000 is taken by another project (BACKEND_HOST_PORT=8001).
+      - "${BACKEND_HOST_PORT:-8000}:8000"
+    volumes:
+      - storage:/app/var/storage
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Background work: bulk user imports (polled every 5 s), and every 5 minutes the billing
+  # pass (trials, renewals, dunning, scheduled changes), invitation expiry and recovery of
+  # interrupted imports. Safe to scale: imports are claimed with SKIP LOCKED and the
+  # billing pass takes an advisory lock.
+  worker:
+    build: ./backend
+    command: ["python", "-m", "app.scripts.worker"]
+    # SIGTERM lets the current pass finish (a workflow pass is capped at 60 s).
+    stop_grace_period: 75s
+    restart: unless-stopped
+    environment: *backend-env
+    volumes:
+      - storage:/app/var/storage
+    # Phase 16: heartbeat written by every worker loop iteration (app/scripts/worker_health.py).
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.scripts.worker_health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      # Host port overridable when 8080 is taken (FRONTEND_HOST_PORT=8081; e-mail links and CORS follow it).
+      - "${FRONTEND_HOST_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  storage:
+  miniodata:
+  clamavdata:

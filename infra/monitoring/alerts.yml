@@ -1,0 +1,97 @@
+# Phase 16: Prometheus alert rules for ConnectHiveCRM. Metric names come from GET /health/metrics
+# (app/services/metrics_service.py). Thresholds are starting points from local measurements, not
+# from production traffic: review them after the first weeks of real load.
+# Validate: promtool check rules infra/monitoring/alerts.yml
+groups:
+  - name: connecthive-availability
+    rules:
+      - alert: HrmsApiDown
+        expr: up{job="connecthive-api"} == 0
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "API metrics endpoint unreachable for 2 minutes"
+          runbook: "docs/phase16-deployment-runbook.md#incident-api-down"
+      - alert: HrmsDatabaseDown
+        expr: hrms_db_up == 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "PostgreSQL is not answering the API"
+          runbook: "docs/phase16-deployment-runbook.md#incident-database"
+      - alert: HrmsRedisDown
+        expr: hrms_redis_up == 0
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Redis unreachable: rate limits and caches fell back to per-process memory"
+
+  - name: connecthive-api
+    rules:
+      # SLI: share of requests answered without a server error (target 99.5 % over 30 days).
+      - record: hrms:api_server_error_ratio_5m
+        expr: |
+          sum(hrms_api_requests_5m{status_class="5xx"})
+          / clamp_min(sum(hrms_api_requests_5m), 1)
+      - alert: HrmsApiServerErrors
+        expr: hrms:api_server_error_ratio_5m > 0.02 and sum(hrms_api_requests_5m) > 50
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: "More than 2 % of API requests failed with 5xx for 10 minutes"
+          runbook: "docs/phase16-deployment-runbook.md#incident-errors"
+      - alert: HrmsApiSlow
+        expr: hrms_api_request_avg_ms_5m > 800
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Mean API latency above 800 ms for 15 minutes"
+      - alert: HrmsApiRateLimited
+        expr: sum(hrms_api_requests_5m{status_class="4xx"}) > 5000
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Unusually many 4xx answers (possible abuse or a broken client)"
+
+  - name: connecthive-worker
+    rules:
+      - alert: HrmsWorkerStalled
+        expr: hrms_worker_last_success_age_seconds{job="periodic"} > 1800
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "The worker's periodic pass has not succeeded for 30 minutes"
+          runbook: "docs/phase16-deployment-runbook.md#incident-worker"
+      - alert: HrmsWorkerJobFailing
+        expr: hrms_worker_failures_1h > 3
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Worker job {{ $labels.job }} failed more than 3 times in the last hour"
+      - alert: HrmsQueueBacklog
+        expr: hrms_queue_oldest_age_seconds{queue=~"domain_events|workflow_executions|notification_email|integration_deliveries"} > 900
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Queue {{ $labels.queue }} has items waiting over 15 minutes"
+      - alert: HrmsImportBacklog
+        expr: hrms_queue_oldest_age_seconds{queue="user_imports"} > 1800
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "A bulk import has been waiting or processing for over 30 minutes"
+
+  - name: connecthive-database
+    rules:
+      - alert: HrmsDbConnectionsHigh
+        expr: sum(hrms_db_connections) / hrms_db_max_connections > 0.8
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "PostgreSQL connections above 80 % of max_connections"
+      - alert: HrmsDbGrowing
+        expr: predict_linear(hrms_db_size_bytes[7d], 30 * 86400) > 0.85 * 500e9
+        for: 1h
+        labels: {severity: ticket}
+        annotations:
+          summary: "Database size projected to exceed 85 % of a 500 GB volume within 30 days (adjust to your disk)"

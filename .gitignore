@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+dist/
+test-results/
+playwright-report/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.local
+*.local
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local file storage
+backend/var/
+
+# Phase 16: deployment environment copies and secret files (never commit)
+infra/env/*.env
+secrets/
+*.pem
+*.dump
+.deploy/
+
+# Phase 20: the E2E platform owner's local TOTP secret (never commit)
+frontend/e2e/.auth/
+
+# Additional Python
+venv/
+*.pyo
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Build and temporary files
+build/
+*.log
+.cache/

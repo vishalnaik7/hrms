@@ -1,0 +1,81 @@
+# Phase 16: TLS-terminating edge proxy for staging and production (docker-compose.prod.yml "proxy").
+#
+# Certificates:
+#   - The platform domain and every company subdomain (<slug>.BASE_DOMAIN, admin.BASE_DOMAIN) use a
+#     wildcard certificate supplied as files (Docker secrets tls_cert / tls_key). Issue it with your
+#     CA or with an ACME DNS-01 client. Wildcards cannot be issued over HTTP-01.
+#   - Verified custom company domains get certificates on demand (ACME HTTP-01/TLS-ALPN). Caddy
+#     first asks the API (/api/v1/tls/ask, Phase 9), which answers 200 only for a verified company
+#     domain, so certificates are never requested for arbitrary names.
+#
+# Environment (from the compose file): BASE_DOMAIN, ACME_EMAIL.
+{
+	email {$ACME_EMAIL}
+	on_demand_tls {
+		ask http://backend:8000/api/v1/tls/ask
+	}
+	servers {
+		# HTTP/3 needs UDP 443; keep to HTTP/1.1 and HTTP/2 unless the firewall allows it.
+		protocols h1 h2
+	}
+}
+
+(app) {
+	encode zstd gzip
+
+	# Internal endpoints never served to the internet: the TLS ask hook (proxy only) and Prometheus
+	# metrics (scraped inside the network, http://backend:8000/health/metrics).
+	@internal path /api/v1/tls/* /health/* /api/v1/health/metrics
+	respond @internal 404
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+		-Via
+	}
+
+	request_body {
+		max_size 25MB
+	}
+
+	# The frontend nginx serves the SPA and proxies /api/ to the backend. Caddy sets X-Forwarded-For
+	# and X-Forwarded-Proto=https; the Host header passes through unchanged (tenant resolution).
+	reverse_proxy frontend:80 {
+		header_up X-Real-IP {remote_host}
+		transport http {
+			response_header_timeout 90s
+		}
+	}
+
+	log {
+		output stdout
+		# No query strings, cookies or authorization headers in access logs.
+		format filter {
+			wrap json
+			fields {
+				# Whole query string (search terms, tokens in links such as calendar feeds).
+				request>uri regexp "\?.*$" ""
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+}
+
+{$BASE_DOMAIN}, *.{$BASE_DOMAIN} {
+	tls /run/secrets/tls_cert /run/secrets/tls_key
+	import app
+}
+
+# Custom company domains (only when ALLOW_CUSTOM_DOMAINS=true and the domain is verified).
+https:// {
+	tls {
+		on_demand
+	}
+	import app
+}
+
+http:// {
+	redir https://{host}{uri} 308
+}
